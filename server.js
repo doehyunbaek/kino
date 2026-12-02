@@ -1,5 +1,6 @@
 import express from 'express';
 import * as cheerio from 'cheerio';
+import { isCineamoOriginalVersion } from './cineamo-language.js';
 
 const server = express();
 const app = express.Router();
@@ -8,7 +9,7 @@ const BASE_PATH = (process.env.BASE_PATH ?? '/kino').replace(/\/+$/, '');
 if (BASE_PATH && !/^\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(BASE_PATH)) {
   throw new Error('BASE_PATH must be / or a path such as /kino');
 }
-const CACHE_MS = 20 * 60 * 1000;
+const PROGRAM_REFRESH_MS = 24 * 60 * 60 * 1000;
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 
 const cinemas = [
@@ -62,7 +63,7 @@ function normalizeEvent(item, cinema) {
 }
 
 const requestHeaders = {
-  'user-agent': 'StuttgartImKino/1.0 (+local cinema guide; respectful 20-minute cache)',
+  'user-agent': 'StuttgartImKino/1.0 (+local cinema guide; 24-hour programme cache)',
   accept: 'application/json, text/html'
 };
 
@@ -95,7 +96,7 @@ async function scrapeCineamo(source) {
         rating: content.ageRating != null ? `FSK ${content.ageRating}` : '',
         language: showing.language || '',
         originalLanguage: showing.originalLanguage || '',
-        isOriginalLanguage: Boolean(showing.isOriginalLanguage),
+        isOriginalLanguage: isCineamoOriginalVersion(showing, source.id),
         isSubtitled: Boolean(showing.isSubtitled),
         subtitledLanguage: showing.subtitledLanguage || ''
       });
@@ -205,15 +206,16 @@ async function collect() {
   };
 }
 
-async function getCachedShowings() {
-  if (cache && Date.now() - cache.time < CACHE_MS) return cache.data;
-  // Deduplicate simultaneous requests so only one scrape can run at a time.
+function refreshShowings() {
   if (!refreshPromise) {
     refreshPromise = collect()
       .then(data => {
-        cache = { time: Date.now(), data };
-        return data;
+        // A complete source outage must not replace the last cached programme.
+        if (!cache || data.sources.some(source => source.ok)) {
+          cache = { time: Date.now(), data };
+        }
       })
+      .catch(error => console.error('Could not refresh the cinema programme:', error))
       .finally(() => { refreshPromise = null; });
   }
   return refreshPromise;
@@ -308,17 +310,14 @@ app.get('/api/catalog/person/:id/credits', async (req, res) => {
 });
 
 app.get('/api/showings', async (_req, res) => {
-  try {
-    const data = await getCachedShowings();
-    const age = cache ? Math.floor((Date.now() - cache.time) / 1000) : 0;
-    res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=60');
-    res.set('Age', String(age));
-    res.json(data);
-  } catch (error) {
-    // Keep serving the last verified result if a refresh fails.
-    if (cache?.data) return res.status(200).json(cache.data);
-    res.status(500).json({ error: 'Das Kinoprogramm konnte nicht geladen werden.', detail: error.message });
-  }
+  // Wait for the initial programme only. Later refreshes run in the background.
+  if (!cache) await refreshPromise;
+  if (!cache) return res.status(503).json({ error: 'Das Kinoprogramm konnte nicht geladen werden.' });
+
+  const age = Math.floor((Date.now() - cache.time) / 1000);
+  res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=60');
+  res.set('Age', String(age));
+  res.json(cache.data);
 });
 app.use(express.static(new URL('./public/', import.meta.url).pathname));
 // Relative browser URLs require a trailing slash at the app's entry point.
@@ -330,4 +329,9 @@ if (BASE_PATH) {
   });
 }
 server.use(BASE_PATH || '/', app);
-server.listen(PORT, () => console.log(`Stuttgart im Kino: http://localhost:${PORT}${BASE_PATH}/`));
+const listener = server.listen(PORT, () => {
+  console.log(`Stuttgart im Kino: http://localhost:${PORT}${BASE_PATH}/`);
+  void refreshShowings();
+  const refreshTimer = setInterval(refreshShowings, PROGRAM_REFRESH_MS);
+  listener.once('close', () => clearInterval(refreshTimer));
+});

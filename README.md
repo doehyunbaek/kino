@@ -43,6 +43,6 @@ Firebase Authentication must enable Google sign-in, the deployed hostname must b
 ## Notes
 
 - Scraping adapters live in `server.js` and normalize JSON-LD `ScreeningEvent`/`Event` data.
-- Results are cached for 20 minutes to be considerate to cinema websites.
+- The server fetches the cinema programme at startup and automatically every 24 hours while it is running, even with no visitors. Requests reuse the cached programme while it refreshes in the background.
 - Only scraped, source-backed showings are displayed; there is no demo fallback.
 - Source websites can change their markup. Verify cinema terms and robots policies before production use.
